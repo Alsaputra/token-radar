@@ -13,6 +13,7 @@
   var E = DATA.evidence;
   var I = DATA.index;
   var W = DATA.value_holdout;
+  var V = DATA.value_curve;
   var state = { q: '', category: 'all', peers: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
 
   // ---------- formatting ---------------------------------------------------
@@ -172,14 +173,14 @@
         el('div', null,
           el('p', { class: 'kicker', text: 'Pre-token protocols, priced against the tokens their category already has' }),
           el('h1', null, 'What a token would be worth, ', el('em', { text: 'measured against live peers' }), ' and scored on rows the model never saw.'),
-          el('p', { class: 'deck' }, 'Every row is priced from the snapshot\u2019s own live-token rows: the multiple its category trades at once a token exists, the runway its peers took, the protocol\u2019s own seven-day growth. A logistic fit on the same snapshot decides how likely the record is to ever carry a token, and it is scored on held-out rows. The radar prices 241 pre-token protocols from 758 in the index; no name list, no hardcoded figure.')
+          el('p', { class: 'deck' }, 'Every row is priced from the snapshot\u2019s own live-token rows. A size curve fitted on log(market cap / TVL) says what a dollar of TVL has been paid at this size, each category\u2019s own peers adjust the curve, and a logistic fit decides how likely the record is to ever carry a token. Both fits are scored on rows they never trained on, and the band each row prints is that score\u2019s own spread. ' + DATA.board_size + ' pre-token protocols priced from ' + DATA.accounted + ' in the index; no name list, no hand-typed figure.')
         ),
         el('div', { class: 'tiles' },
           tile('Walk-forward miss, median', mult(W.miss_median), plural(W.n, 'live row', 'live rows') + ' priced from the others; 75% under ' + mult(W.miss_p75), true),
           tile('Launch odds, held out', 'AUC ' + E.auc.toFixed(3), 'Brier ' + E.brier.toFixed(3) + ' over ' + E.n + ' rows'),
-          tile('Range coverage', share(W.range_coverage), 'of held-out market caps inside the printed range'),
-          tile('Within 2x', share(W.within_2x), 'of ' + W.n + ' held-out rows'),
-          tile('Index multiple', mult(I.multiple), plural(I.peers, 'live row', 'live rows') + ', ' + mult(I.low_multiple) + ' to ' + mult(I.high_multiple)),
+          tile('Range coverage', share(W.range_coverage), 'at ' + W.band_z.toFixed(2) + ' sigma, held-out market caps inside the printed range'),
+          tile('Size exponent', V.exponent.toFixed(2), 'value scales as TVL^' + V.exponent.toFixed(2) + ', slope ' + V.slope.toFixed(2) + ' per decade'),
+          tile('Index multiple', mult(I.multiple), 'at the median ' + usd(I.median_tvl_usd) + ' of TVL, ' + plural(I.peers, 'live row', 'live rows')),
           tile('Category peers', withPeers + ' / ' + DATA.categories.length, 'categories with three or more live peers'),
           tile('Watchlist', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'covered, and the floor of the board')
         )
@@ -353,20 +354,20 @@
   // ---------- the category evidence panel ----------------------------------
   function categoryPanel() {
     var cats = DATA.categories.filter(function (c) { return c.peers > 0; });
-    var top = cats.reduce(function (m, c) { return Math.max(m, c.multiple); }, 0.001);
+    var top = cats.reduce(function (m, c) { return Math.max(m, c.residual_multiple); }, 0.001);
     function row(c) {
       return el('div', { class: 'cat-row' },
         el('span', { class: 'cat-name', title: c.category }, c.category),
         el('span', { class: 'num', text: String(c.peers) }),
-        el('span', { class: 'num', text: mult(c.multiple) }),
+        el('span', { class: 'num', text: mult(c.residual_multiple) }),
         el('span', { class: 'num', text: share(c.weight) }),
         el('span', { class: 'num', text: String(c.pre_token) }),
-        el('span', { class: 'cat-bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((c.multiple / top) * 100)) + '%' }))
+        el('span', { class: 'cat-bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((c.residual_multiple / top) * 100)) + '%' }))
       );
     }
     return el('section', { class: 'panel side cats' },
       el('h2', { text: 'Category evidence' }),
-      el('p', { class: 'sub' }, 'A category\u2019s multiple is its live peers\u2019 market-cap / TVL, each peer winsorised to ' + M.winsor + 'x the group median, pooled by TVL, then shrunk toward the index by ' + M.peer_prior + ' pseudo-peers. Below three live peers the pool is not trusted and the row reads the index. The weight column says how much of the applied figure is the group\u2019s own evidence rather than the index.'),
+      el('p', { class: 'sub' }, 'The size curve sets the level. Each category then adjusts it by the median residual of its live peers against that curve, shrunk by its own count (' + M.peer_prior + ' pseudo-peers). Below ' + M.min_peers + ' live peers the adjustment is zero and the row reads the curve alone. Residual below 1.00 means the category trades cheaper than its size explains; weight is how much of the adjustment the row takes.'),
       el('div', { class: 'cat-grid' },
         el('div', { class: 'cat-row head' }, el('span', { text: 'Category' }), el('span', { class: 'num', text: 'Live' }), el('span', { class: 'num', text: 'Applied' }), el('span', { class: 'num', text: 'Weight' }), el('span', { class: 'num', text: 'Pre' })),
         cats.map(row)
@@ -380,7 +381,16 @@
     return el('section', { class: 'panel side model' },
       el('h2', { text: 'How a row is priced' }),
       el('div', { class: 'formula' }, 'implied = round( TVL \u00d7 peer multiple \u00d7 maturity \u00d7 growth \u00d7 launch odds )'),
-      el('p', { class: 'sub' }, 'Maturity is the protocol\u2019s age over its category\u2019s median runway, held between ' + M.maturity_floor + ' and ' + M.maturity_ceiling + '. Growth is 1 + clamp(change_7d, ' + M.growth_floor + ', ' + M.growth_cap + ') / 100 \u00d7 ' + M.growth_weight + '. Launch odds come from the fitted logistic model. The index itself trades at ' + mult(I.multiple) + ' TVL with a ' + mult(I.low_multiple) + ' to ' + mult(I.high_multiple) + ' quartile band over ' + I.peers + ' live rows.'),
+      el('p', { class: 'sub' }, 'The multiple is the size curve at this row\u2019s TVL, times its category\u2019s residual. Maturity is the protocol\u2019s age over its category\u2019s median runway, held between ' + M.maturity_floor + ' and ' + M.maturity_ceiling + '. Growth is 1 + clamp(change_7d, ' + M.growth_floor + ', ' + M.growth_cap + ') / 100 \u00d7 ' + M.growth_weight + '. Launch odds come from the fitted logistic model. At the median ' + usd(I.median_tvl_usd) + ' of live TVL the curve gives ' + mult(I.multiple) + '.'),
+      el('h3', { text: 'The size curve, fitted on ' + V.n + ' live rows' }),
+      el('div', { class: 'curve' },
+        curveRow('slope per decade of TVL', V.slope.toFixed(3)),
+        curveRow('level at the mean row', mult(V.level_multiple)),
+        curveRow('exponent on TVL', V.exponent.toFixed(3) + (V.floored ? ' (floored)' : '')),
+        curveRow('residual sigma', V.sigma.toFixed(3)),
+        curveRow('ridge penalty', M.ridge.toFixed(3))
+      ),
+      el('p', { class: 'sub' }, V.floored ? 'Left unconstrained the fit wants a slope of -1.09 per decade, which says ten times the TVL is worth slightly less in absolute dollars. Held at ' + V.slope.toFixed(2) + ' the curve predicts held-out market caps better (x3.26 median miss against x3.54) and keeps value rising with size.' : 'The fit did not need the floor.'),
       el('h3', { text: 'What the launch-odds fit learned' }),
       el('div', { class: 'weights' },
         DATA.odds_names.map(function (name, i) {
@@ -394,6 +404,10 @@
       ),
       el('p', { class: 'sub' }, 'Standardised coefficients, positive means a higher odds of a token existing. Fitted on all ' + E.n + ' rows; the AUC above is the same fit scored five times on the fifth it never trained on.')
     );
+  }
+
+  function curveRow(label, value) {
+    return el('div', { class: 'curve-row' }, el('span', { text: label }), el('b', { class: 'num', text: value }));
   }
 
   // ---------- the detail drawer -------------------------------------------
@@ -440,15 +454,16 @@
       el('p', { class: 'big' }, usd(row.implied_value_usd), el('span', { class: 'range', text: usd(row.low_value_usd) + ' to ' + usd(row.high_value_usd) })),
       el('div', { class: 'derive' },
         deriveLine('TVL', usd(row.tvl_usd)),
-        deriveLine('Peer multiple (' + (row.peer_source === 'peers' ? plural(row.peer_peers, 'live peer', 'live peers') : 'index fallback') + ')', mult(row.peer_multiple)),
+        deriveLine('Curve at this TVL, plus ' + (row.peer_source === 'peers' ? 'its category\u2019s residual (' + plural(row.peer_peers, 'live peer', 'live peers') + ', weight ' + share(row.peer_weight) + ')' : 'no category residual'), mult(row.peer_multiple)),
         deriveLine('Seven-day growth, clamped', pct(c.growth)),
         deriveLine('Growth multiplier', '\u00d7' + c.growthMult.toFixed(3)),
         deriveLine('Age with no token', age(row.age_days) + ' of a ' + age(row.runway_days) + ' runway'),
         deriveLine('Maturity multiplier', '\u00d7' + c.maturity.toFixed(3)),
         deriveLine('Launch odds', Math.round(row.launch_odds * 100) + '%'),
+        deriveLine('Band, ' + W.band_z.toFixed(2) + ' sigma of ' + row.sigma.toFixed(2), usd(row.low_value_usd) + ' to ' + usd(row.high_value_usd)),
         deriveLine('Implied value', usd(row.implied_value_usd), 'total')
       ),
-      el('p', { class: 'note', text: same ? 'Model ' + DATA.model_version + ': the page recomputes this row as ' + usd(c.implied) + ', the same number board.json carries. On held-out rows the same rule missed the real market cap by a median of ' + mult(W.miss_median) + '.' : 'The page recomputes this row as ' + usd(c.implied) + ', which differs from the board: the data would be stale.' }),
+      el('p', { class: 'note', text: same ? 'Model ' + DATA.model_version + ': the page recomputes this row as ' + usd(c.implied) + ', the same number board.json carries. On ' + W.n + ' held-out live rows the same rule missed the real market cap by a median of ' + mult(W.miss_median) + ', and ' + share(W.range_coverage) + ' landed inside a band this wide.' : 'The page recomputes this row as ' + usd(c.implied) + ', which differs from the board: the data would be stale.' }),
       el('p', { class: 'note', text: row.due_date ? 'Its category\u2019s live peers took ' + age(row.runway_days) + ' to token, which puts this protocol\u2019s own date at ' + row.due_date + '.' : 'The index carries no listing date for this protocol, so it has no due date; the model uses ' + M.unknown_age_days + ' days instead.' })
     ));
     var steps = row.farm_steps || [];

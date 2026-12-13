@@ -75,6 +75,50 @@ ok(paint.rendered === paint.rows, `every board row is in the DOM (${paint.render
 ok(paint.tiles >= 6, `cover carries ${paint.tiles} validation tiles`);
 ok(paint.bands === 3, `accounting strip has ${paint.bands} bands`);
 
+// ---------- every figure the cover prints must be the model's own
+const cover = await evalJs('(() => { const d = window.RADAR; const tiles = [...document.querySelectorAll(".tile")].map((t) => [t.querySelector(".tile-label").textContent, t.querySelector("b").textContent]); return { tiles, W: d.value_holdout, V: d.value_curve, I: d.index, E: d.evidence }; })()');
+const flat = Object.fromEntries(cover.tiles);
+const near = (a, b, tol) => Math.abs(Number(String(a).replace(/[^0-9.-]/g, "")) - b) <= tol;
+ok(near(flat["Size exponent"], cover.V.exponent, 0.005), `size exponent tile reads ${flat["Size exponent"]} = ${cover.V.exponent.toFixed(3)}`);
+ok(flat["Range coverage"] === Math.round(cover.W.range_coverage * 100) + "%", `range coverage tile ${flat["Range coverage"]} = ${Math.round(cover.W.range_coverage * 100)}%`);
+ok(flat["Launch odds, held out"].indexOf(cover.E.auc.toFixed(3)) >= 0, `odds tile names AUC ${cover.E.auc.toFixed(3)}`);
+
+// ---------- the detail drawer prints the row's own derivation, not the index's
+await load(1440, 900, "#p=veda");
+const drawer = await evalJs(`(() => {
+  const d = document.querySelector('dialog[open]');
+  if (!d) return null;
+  const row = window.RADAR.rows.find((r) => r.slug === 'veda');
+  const lines = [...d.querySelectorAll('.derive div')].map((n) => [n.querySelector('span').textContent, n.querySelector('b').textContent]);
+  const money = (s) => Number(String(s).replace(/[^0-9.]/g, ''));
+  const unit = (s) => (s.includes('B') ? 1e9 : s.includes('M') ? 1e6 : s.includes('K') ? 1e3 : 1);
+  const implied = lines.find((l) => /Implied value\s*$/.test(l[0]) || l[0] === 'Implied value');
+  const band = lines.find((l) => l[0].startsWith('Band,'));
+  const tex = d.textContent;
+  return {
+    lines: lines.length,
+    implied: implied ? money(implied[1]) * unit(implied[1]) : null,
+    target: row.implied_value_usd,
+    band: band ? band[1] : null,
+    sigma: row.sigma,
+    steps: d.querySelectorAll('.steps li').length,
+    statesBand: !!band && band[1].includes(' to '),
+    namesResidual: /residual|no category/.test(tex)
+  };
+})()`);
+ok(drawer !== null, "veda has a detail drawer");
+ok(drawer.lines >= 8, `drawer prints ${drawer.lines} derivation lines`);
+const rel = Math.abs(drawer.implied - drawer.target) / drawer.target;
+ok(rel < 0.005, `drawer's implied value ${drawer.implied} matches the board's ${drawer.target} within display rounding (${(rel * 100).toFixed(3)}%)`);
+ok(drawer.statesBand, `drawer prints the row's own band: ${drawer.band}`);
+ok(drawer.namesResidual, "drawer says where the multiple came from");
+ok(drawer.steps === 7, `drawer prints ${drawer.steps} farm steps`);
+
+// ---------- the curve table is the shipped curve
+const curve = await evalJs('(() => { const d = window.RADAR; const rows = [...document.querySelectorAll(".curve-row")].map((r) => [r.querySelector("span").textContent, r.querySelector("b").textContent]); return { rows, V: d.value_curve }; })()');
+ok(curve.rows.length === 5, `curve table has ${curve.rows.length} rows`);
+ok(curve.rows[0][1].indexOf(curve.V.slope.toFixed(3)) >= 0, `curve table's slope ${curve.rows[0][1]} = ${curve.V.slope.toFixed(3)}`);
+
 // ---------- overflow at three widths
 for (const w of [360, 414, 768, 1024, 1440]) {
   await load(w, 900, "");

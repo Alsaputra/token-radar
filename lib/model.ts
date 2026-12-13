@@ -4,24 +4,26 @@
 // pre-token protocols below the floor, ranked by the same rule. A protocol is pre-token when its
 // index entry records no token: no market cap, no CoinGecko id, no symbol.
 //
-// The implied value is the value of a token in the protocol's own category, discounted three ways:
+// The implied value is what a token in the protocol's own category would be worth, discounted three
+// ways:
 //
-//   peers      the live-token protocols in the same category (lib/peers.ts)
-//   multiple   what a dollar of TVL in that category has been worth once a token exists: the group's
-//              pooled market-cap / TVL, each peer winsorised, shrunk toward the index by four peers
+//   value      a size curve on the snapshot's live-token rows (lib/value.ts): a ridge regression of
+//              log(mcap / TVL) on log TVL, plus the category's own median residual, shrunk by the
+//              peer count and used only where the category holds three or more live rows. Every
+//              live row was held out once to score it (lib/holdout.ts), and the band is that score's
+//              own residual spread, not a guess.
 //   maturity   clamp(age / runway, 0.35, 1): how far this protocol is along its category's runway
 //   growth     1 + (this protocol's seven-day growth, clamped to -60..120, x 0.5)
 //   odds       the logistic fit's chance the record ever carries a token (lib/fit.ts), the factor
 //              that keeps a category which never lists tokens from being ranked on TVL alone
 //   implied    max(1, round(tvl_usd x multiple x maturity x growth x odds))
 //
-// A category with no live peer reads the whole index's multiple and runway, and its row says so.
-// Both fits state their held-out score, computed here at build time over rows they never trained
-// on. No protocol name is special-cased, and no coefficient is hand-written.
+// No protocol name is special-cased, and no coefficient is hand-written: both fits are solved here
+// on the snapshot at build time, and both state their held-out score.
 
 import type { Snapshot, SnapshotProtocol } from './types.ts';
-import { ageDays, chainCounts, features, fitOdds, isPreToken, launchRates, oddsHoldout, oddsOf, median, type HoldoutScore } from './fit.ts';
-import { categoryEvidence, dueDate, PEER_PRIOR, WINSOR, type CategoryEvidence, type IndexEvidence } from './peers.ts';
+import { ageDays, chainCounts, features, fitOdds, isPreToken, launchRates, median, oddsHoldout, oddsOf, type HoldoutScore } from './fit.ts';
+import { BAND_Z, MIN_PEERS, PEER_PRIOR, VALUE_RIDGE, curveLog, dueDate, fitValue, valueEvidence, type CategoryResidual, type ValueEvidence, type ValueFit } from './value.ts';
 import { walkForward, type WalkForward } from './holdout.ts';
 import { farmSteps, stepText, type FarmStep } from './farm.ts';
 import { liveRows, LIVE_ROWS, type LiveRow } from './live.ts';
@@ -35,7 +37,9 @@ export interface ModelConstants {
   growth_cap: number;
   unknown_age_days: number;
   peer_prior: number;
-  winsor: number;
+  min_peers: number;
+  ridge: number;
+  band_z: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -46,11 +50,13 @@ export const MODEL: ModelConstants = {
   growth_cap: 120,
   unknown_age_days: 365,
   peer_prior: PEER_PRIOR,
-  winsor: WINSOR,
+  min_peers: MIN_PEERS,
+  ridge: VALUE_RIDGE,
+  band_z: BAND_Z,
 };
 
 /** The model's version label: the dashboard names it and the dossier quotes it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
@@ -74,11 +80,13 @@ export interface BoardRow {
     peer_multiple: number;
     peer_peers: number;
     peer_source: 'peers' | 'index';
+    peer_weight: number;
     runway_days: number;
     maturity: number;
     growth_pct: number;
     growth_multiplier: number;
     launch_odds: number;
+    sigma: number;
     low_value_usd: number;
     high_value_usd: number;
   };
@@ -101,17 +109,35 @@ export interface RadarRow {
   peer_multiple: number;
   peer_peers: number;
   peer_source: 'peers' | 'index';
+  peer_weight: number;
   maturity: number;
   runway_days: number;
   growth_pct: number;
   growth_multiplier: number;
   launch_odds: number;
+  sigma: number;
   low_value_usd: number;
   high_value_usd: number;
   farm_steps: string[];
 }
 
-/** Everything the dashboard needs: the board, the live set, the category evidence and the fits. */
+/** The index's own figures: what the size curve says at the median live row, and its spread. */
+export interface IndexEvidence {
+  peers: number;
+  /** The multiple a live protocol at the median TVL trades at, exp(median log-multiple). */
+  multiple: number;
+  /** The band the model prints, exp(median log-multiple -/+ BAND_Z x sigma). */
+  low_multiple: number;
+  high_multiple: number;
+  runway_days: number;
+  /** Median live TVL, the point on the curve the index multiple is read at. */
+  median_tvl_usd: number;
+  /** Share of live rows whose own multiple fell inside the printed band, measured. */
+  band_coverage: number;
+  band_rows: number;
+}
+
+/** Everything the dashboard needs: the board, the live set, the value evidence and the fits. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -126,13 +152,14 @@ export interface RadarData {
   never_ranked: number;
   index: IndexEvidence;
   evidence: HoldoutScore;
-  /** The value model's own walk-forward score, every live row held out once. */
   value_holdout: WalkForward;
+  /** The value curve, as the page's table shows it. */
+  value_curve: { slope: number; level_multiple: number; exponent: number; sigma: number; n: number; floored: boolean };
   odds_names: string[];
   odds_weights: number[];
   rows: RadarRow[];
   live: LiveRow[];
-  categories: Array<Pick<CategoryEvidence, 'category' | 'peers' | 'multiple' | 'median_multiple' | 'low_multiple' | 'high_multiple' | 'runway_days' | 'pre_token' | 'weight' | 'source'>>;
+  categories: Array<Pick<CategoryResidual, 'category' | 'peers' | 'weight' | 'runway_days' | 'pre_token'> & { residual_multiple: number }>;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -152,11 +179,9 @@ const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 export interface Scored {
   p: SnapshotProtocol;
   multiple: number;
-  low: number;
-  high: number;
-  peers: number;
-  source: 'peers' | 'index';
-  runway: number;
+  lowMultiple: number;
+  highMultiple: number;
+  ev: ValueEvidence;
   maturity: number;
   growthPct: number;
   growthMult: number;
@@ -169,32 +194,41 @@ export interface Scored {
 }
 
 /**
- * The model terms and the implied value one protocol gets. `lowValue` and `highValue` apply the
- * category's own P25 and P75 multiple in place of the pooled figure, so a row's range is the range
- * its peers actually showed; both are still multiplied by maturity, growth and odds, which are the
- * row's own figures and do not move with the peer spread.
+ * The model terms and the implied value one protocol gets. The band is the row's own multiple plus
+ * or minus BAND_Z residual sigmas in log space, so a row that rests on a wider spread is shown a
+ * wider range, and a category with more peers shows a narrower one. Both ends are still multiplied
+ * by maturity, growth and odds, which are the row's own figures and do not move with the estimate's
+ * spread.
  */
-export function scoreOne(p: SnapshotProtocol, asOf: string, evidence: Map<string, CategoryEvidence>, index: IndexEvidence, odds: number): Scored {
-  const e = evidence.get(p.category ?? '');
-  const multiple = e?.multiple ?? index.multiple;
-  const low = e?.low_multiple ?? index.low_multiple;
-  const high = e?.high_multiple ?? index.high_multiple;
-  const peerCount = e?.peers ?? 0;
-  const source: 'peers' | 'index' = e?.source ?? 'index';
-  const runway = e?.runway_days ?? index.runway_days;
+export function scoreOne(p: SnapshotProtocol, asOf: string, ev: ValueEvidence, odds: number): Scored {
   const age = ageDays(asOf, p.listed_at);
   const ageForModel = age ?? MODEL.unknown_age_days;
+  const runway = ev.runway_days;
   const maturity = Math.min(MODEL.maturity_ceiling, Math.max(MODEL.maturity_floor, runway > 0 ? ageForModel / runway : MODEL.maturity_ceiling));
   const growthPct = Math.min(MODEL.growth_cap, Math.max(MODEL.growth_floor, p.change_7d ?? 0));
   const growthMult = 1 + (growthPct / 100) * MODEL.growth_weight;
-  const value = Math.max(1, p.tvl_usd) * multiple;
   const factor = maturity * growthMult * odds;
-  const implied = Math.max(1, Math.round(value * factor));
-  // The range keeps the row's own maturity and growth but swaps the pooled multiple for the peers'
-  // quartiles; it narrows to the point estimate when the category never showed a spread.
-  const lowValue = Math.max(1, Math.round(Math.max(1, p.tvl_usd) * Math.min(low, multiple) * factor));
-  const highValue = Math.max(lowValue, Math.round(Math.max(1, p.tvl_usd) * Math.max(high, multiple) * factor));
-  return { p, multiple, low, high, peers: peerCount, source, runway, maturity, growthPct, growthMult, odds, implied, lowValue, highValue, age, due: dueDate(p.listed_at, runway) };
+  const implied = Math.max(1, Math.round(Math.max(1, p.tvl_usd) * ev.multiple * factor));
+  const lowMultiple = Math.exp(ev.log_multiple - MODEL.band_z * ev.sigma);
+  const highMultiple = Math.exp(ev.log_multiple + MODEL.band_z * ev.sigma);
+  const lowValue = Math.max(1, Math.round(Math.max(1, p.tvl_usd) * lowMultiple * factor));
+  const highValue = Math.max(lowValue, Math.round(Math.max(1, p.tvl_usd) * highMultiple * factor));
+  return {
+    p,
+    multiple: ev.multiple,
+    lowMultiple,
+    highMultiple,
+    ev,
+    maturity,
+    growthPct,
+    growthMult,
+    odds,
+    implied,
+    lowValue,
+    highValue,
+    age,
+    due: dueDate(p.listed_at, runway),
+  };
 }
 
 /** Whether a protocol is one the board may rank: pre-token and not a versioned pool of another. */
@@ -202,13 +236,41 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && !VERSIONED.test(p.name);
 }
 
+/** The index's own figures from the fitted curve and the live rows. */
+function indexEvidence(protocols: SnapshotProtocol[], asOf: string, fit: ValueFit): IndexEvidence {
+  const live = protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const medianTvl = median(live.map((p) => p.tvl_usd)) ?? 0;
+  // The index multiple is the curve read at the median live protocol, so the band beside it is the
+  // curve's own spread and the page's two figures come from one function.
+  const level = Math.exp(curveLog(medianTvl, fit));
+  const low = level * Math.exp(-MODEL.band_z * fit.sigma);
+  const high = level * Math.exp(MODEL.band_z * fit.sigma);
+  let inside = 0;
+  for (const p of live) {
+    const m = p.mcap_usd! / p.tvl_usd;
+    if (m >= low && m <= high) inside++;
+  }
+  const ages = live.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
+  return {
+    peers: live.length,
+    multiple: level,
+    low_multiple: low,
+    high_multiple: high,
+    runway_days: median(ages) ?? 365,
+    median_tvl_usd: medianTvl,
+    band_coverage: live.length ? inside / live.length : 0,
+    band_rows: live.length,
+  };
+}
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; categories: Map<string, CategoryEvidence>; index: IndexEvidence; evidence: HoldoutScore; fit: ReturnType<typeof fitOdds> } {
-  const { categories, index } = categoryEvidence(snapshot.protocols, snapshot.as_of);
+export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: ValueFit; categories: Map<string, CategoryResidual>; index: IndexEvidence; evidence: HoldoutScore; oddsFit: ReturnType<typeof fitOdds> } {
+  const { fit, categories } = fitValue(snapshot.protocols, snapshot.as_of);
+  const index = indexEvidence(snapshot.protocols, snapshot.as_of, fit);
   const rates = launchRates(snapshot.protocols);
   const chains = chainCounts(snapshot.protocols);
   const rowsAll = snapshot.protocols.map((p) => ({ y: isPreToken(p) ? 0 : 1, x: features(p, snapshot.as_of, rates, chains) }));
-  const fit = fitOdds(rowsAll.map((r) => r.x), rowsAll.map((r) => r.y));
+  const oddsFit = fitOdds(rowsAll.map((r) => r.x), rowsAll.map((r) => r.y));
   const evidence = oddsHoldout(snapshot.protocols, snapshot.as_of);
 
   const chosen = new Map<string, SnapshotProtocol>();
@@ -224,7 +286,9 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; categories:
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   for (const p of early) chosen.set(p.slug, p);
 
-  const scored = [...chosen.values()].map((p) => scoreOne(p, snapshot.as_of, categories, index, oddsOf(fit, features(p, snapshot.as_of, rates, chains))));
+  const scored = [...chosen.values()].map((p) =>
+    scoreOne(p, snapshot.as_of, valueEvidence(p, fit, categories, index.runway_days), oddsOf(oddsFit, features(p, snapshot.as_of, rates, chains))),
+  );
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
 
   const board = scored.map((s, i) => ({
@@ -245,24 +309,26 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; categories:
     implied_value_usd: s.implied,
     model: {
       peer_multiple: s.multiple,
-      peer_peers: s.peers,
-      peer_source: s.source,
-      runway_days: s.runway,
+      peer_peers: s.ev.peers,
+      peer_source: s.ev.source,
+      peer_weight: s.ev.weight,
+      runway_days: s.ev.runway_days,
       maturity: s.maturity,
       growth_pct: s.growthPct,
       growth_multiplier: s.growthMult,
       launch_odds: s.odds,
+      sigma: s.ev.sigma,
       low_value_usd: s.lowValue,
       high_value_usd: s.highValue,
     },
-    farm_steps: farmSteps(s.p, s.age, s.growthPct, s.implied, s.multiple, s.runway).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.growthPct, s.implied, s.multiple, s.ev.runway_days).map(stepText),
   }));
-  return { board, categories, index, evidence, fit };
+  return { board, fit, categories, index, evidence, oddsFit };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, categories, index, evidence, fit } = buildBoard(snapshot);
+  const { board, fit, categories, index, evidence, oddsFit } = buildBoard(snapshot);
   const valueHoldout = walkForward(snapshot.protocols, snapshot.as_of);
   const live = liveRows(snapshot);
   const preToken = snapshot.protocols.filter(isPreToken);
@@ -272,14 +338,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .map((c) => ({
       category: c.category,
       peers: c.peers,
-      multiple: round4(c.multiple),
-      median_multiple: round4(c.median_multiple),
-      low_multiple: round4(c.low_multiple),
-      high_multiple: round4(c.high_multiple),
+      weight: round4(c.weight),
       runway_days: Math.round(c.runway_days),
       pre_token: c.pre_token,
-      weight: round4(c.weight),
-      source: c.source,
+      residual_multiple: round4(Math.exp(c.residual)),
     }));
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -293,7 +355,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     live_size: snapshot.protocols.length - preToken.length,
     accounted: snapshot.protocols.length,
     never_ranked: preToken.length - board.length,
-    index: { ...index, multiple: round4(index.multiple), low_multiple: round4(index.low_multiple), high_multiple: round4(index.high_multiple), band_coverage: round4(index.band_coverage) },
+    index: {
+      peers: index.peers,
+      multiple: round4(index.multiple),
+      low_multiple: round4(index.low_multiple),
+      high_multiple: round4(index.high_multiple),
+      runway_days: index.runway_days,
+      median_tvl_usd: index.median_tvl_usd,
+      band_coverage: round4(index.band_coverage),
+      band_rows: index.band_rows,
+    },
     evidence: { n: evidence.n, auc: round4(evidence.auc), brier: round4(evidence.brier), within_20: round4(evidence.within_20) },
     value_holdout: {
       n: valueHoldout.n,
@@ -301,9 +372,19 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       miss_p75: round4(valueHoldout.miss_p75),
       within_2x: round4(valueHoldout.within_2x),
       range_coverage: round4(valueHoldout.range_coverage),
+      band_z: round4(valueHoldout.band_z),
+      sigma_median: round4(valueHoldout.sigma_median),
     },
-    odds_names: [...fit.names],
-    odds_weights: fit.weights.map(round4),
+    value_curve: {
+      slope: round4(fit.slope),
+      level_multiple: round4(Math.exp(fit.intercept)),
+      exponent: round4(fit.exponent),
+      sigma: round4(fit.sigma),
+      n: fit.n,
+      floored: fit.floored,
+    },
+    odds_names: [...oddsFit.names],
+    odds_weights: oddsFit.weights.map(round4),
     rows: board.map(radarRow),
     live,
     categories: visible,
@@ -328,11 +409,13 @@ export function radarRow(row: BoardRow): RadarRow {
     peer_multiple: row.model.peer_multiple,
     peer_peers: row.model.peer_peers,
     peer_source: row.model.peer_source,
+    peer_weight: row.model.peer_weight,
     maturity: row.model.maturity,
     runway_days: row.model.runway_days,
     growth_pct: row.model.growth_pct,
     growth_multiplier: row.model.growth_multiplier,
     launch_odds: row.model.launch_odds,
+    sigma: row.model.sigma,
     low_value_usd: row.model.low_value_usd,
     high_value_usd: row.model.high_value_usd,
     farm_steps: row.farm_steps,
@@ -399,6 +482,7 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 100_000_000_000_000) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (!(r.model.low_value_usd <= r.implied_value_usd && r.model.high_value_usd >= r.implied_value_usd)) return `${r.slug} has a range that does not bracket its point estimate`;
   }
   return null;
 }
@@ -413,4 +497,4 @@ export function boardJson(rows: BoardRow[]): string {
   return `${JSON.stringify({ rows })}\n`;
 }
 
-export { LIVE_ROWS, type LiveRow, type FarmStep, type CategoryEvidence, type IndexEvidence, median };
+export { LIVE_ROWS, type LiveRow, type FarmStep, type CategoryResidual, type ValueEvidence, type ValueFit, median, curveLog };

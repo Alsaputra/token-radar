@@ -217,6 +217,11 @@ tbody tr[data-selected="true"] { background: var(--accent-soft); }
 .weight-bar i.neg { background: var(--negative); margin-left: auto; }
 .weight .num { text-align: right; }
 
+.curve { display: grid; gap: 3px; font: 12px/1.5 var(--mono); }
+.curve-row { display: grid; grid-template-columns: 1fr auto; gap: var(--s3); border-bottom: 1px solid var(--hair); padding: 3px 0; }
+.curve-row span { color: var(--muted); }
+.curve-row b { font-weight: 500; }
+
 /* ---------- empty, buttons ---------- */
 .empty { padding: var(--s7) var(--s5); text-align: center; display: grid; gap: var(--s3); justify-items: center; }
 .empty p { color: var(--muted); }

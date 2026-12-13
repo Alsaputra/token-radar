@@ -85,11 +85,12 @@ const M = data.model;
 const mismatch = [];
 for (const r of data.rows) {
   const growth = Math.min(M.growth_cap, Math.max(M.growth_floor, r.change_7d === null ? 0 : r.change_7d));
-  const growthMult = Math.min(M.growth_mult_ceiling, Math.max(M.growth_mult_floor, 1 + (growth / 100) * M.growth_weight));
+  const growthMult = 1 + (growth / 100) * M.growth_weight;
   const age = r.age_days === null ? M.unknown_age_days : r.age_days;
-  const maturity = M.maturity_floor + (Math.min(Math.max(age, 0), M.maturity_days) / M.maturity_days) * M.maturity_range;
-  const implied = Math.max(1, Math.round(r.tvl_usd * r.category_multiple * growthMult * maturity));
+  const maturity = Math.min(M.maturity_ceiling, Math.max(M.maturity_floor, r.runway_days > 0 ? age / r.runway_days : 1));
+  const implied = Math.max(1, Math.round(Math.max(1, r.tvl_usd) * r.peer_multiple * maturity * growthMult * r.launch_odds));
   if (implied !== r.implied_value_usd) mismatch.push(r.slug);
+  if (!(r.low_value_usd <= r.implied_value_usd && r.high_value_usd >= r.implied_value_usd)) mismatch.push(r.slug + " range");
 }
 ok(mismatch.length === 0, `the page recomputes every row to its board value (${data.rows.length} rows) ${mismatch.slice(0, 3).join(",")}`);
 const rowSlugs = new Set(rows.map((r) => r.slug));

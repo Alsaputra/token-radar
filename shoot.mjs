@@ -59,7 +59,7 @@ const states = [
     name: "1-board.png",
     hash: "",
     ready: "document.querySelectorAll('tbody tr').length > 200 && document.querySelector('.controls') !== null",
-    expect: "board: 226 rows, header, controls, table",
+    expect: "cover with validation tiles, accounting strip, controls, 241-row board",
   },
   {
     name: "2-detail.png",
@@ -70,7 +70,7 @@ const states = [
   },
   {
     name: "3-filtered.png",
-    hash: "#category=Dexs&peers=3",
+    hash: "#category=Dexs&peers=peers",
     ready: "(() => { const rows = document.querySelectorAll('tbody tr'); const cats = [...rows].every((r) => r.querySelector('.sub').textContent.startsWith('Dexs')); return rows.length > 2 && rows.length < 60 && cats && document.querySelector('dialog[open]') === null; })()",
     expect: "filtered board: Dexs only, 3+ peers",
   },
@@ -78,9 +78,9 @@ const states = [
     name: "4-multiples.png",
     hash: "",
     ready: "document.querySelector('tbody tr') !== null",
-    scroll: "document.querySelector('.panel.model').scrollIntoView({ block: 'start' })",
-    expect: "category multiples panel",
-    check: "(() => { const h = document.querySelectorAll('.cat-row'); return h.length > 8 && document.querySelector('dialog[open]') === null; })()",
+    scroll: "window.scrollTo(0, document.querySelector('.panel.model').getBoundingClientRect().top + window.scrollY - 90)",
+    expect: "category evidence and model weights panel",
+    check: "(() => { const p = document.querySelector('.panel.model'); if (!p) return false; const r = p.getBoundingClientRect(); return r.top >= 0 && r.top < 260 && document.querySelectorAll('.weight').length === 7 && document.querySelector('dialog[open]') === null; })()",
   },
 ];
 

@@ -19,11 +19,17 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 500;
-  if (p.tvl_usd >= 1_000_000_000) return 250;
-  if (p.tvl_usd >= 100_000_000) return 100;
+/**
+ * How much capital one farm position needs, from the protocol's own TVL: a ticket no larger than
+ * the pool can absorb, and small enough that the round trip's gas stays a small fraction of the
+ * deposit. A ticket that is fixed above the pool's own size is a ticket whose claim is measured
+ * against a TVL the position never touches.
+ */
+export function capitalFor(p: SnapshotProtocol): number {
+  const share = p.tvl_usd / 50_000;
+  if (share >= 500) return 500;
+  if (share >= 250) return 250;
+  if (share >= 100) return 100;
   return 50;
 }
 
@@ -67,15 +73,17 @@ function money(n: number): string {
  * last step states the exit that makes the bet bounded. Everything in between follows the row's
  * category, TVL and age.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: number, launchValue: number, peerMultiple: number, runwayDays: number): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: number, launchValue: number, lowValue: number, highValue: number, peerMultiple: number, runwayDays: number): FarmStep[] {
   const chain = chainOf(p);
-  const capital = capitalFor(p);
+  const payoff = farmPayoff(p, age, launchValue, lowValue, highValue);
+  const capital = payoff.capital;
   const hold = holdDaysFor(age);
   const grown = growthPct >= 0 ? `grew ${growthPct.toFixed(1)}% in the last seven days` : `fell ${Math.abs(growthPct).toFixed(1)}% in the last seven days`;
   const ageText = age === null ? 'has no listing date in the index' : `has been listed for ${age} days`;
+  const payout = `A $${payoff.capital} position against ${money(p.tvl_usd)} of TVL costs about $${payoff.gas} of gas over ${payoff.weeks} week${payoff.weeks === 1 ? '' : 's'}; at this board's ${peerMultiple.toFixed(2)}x that position's claim is ${money(payoff.claim_usd)}, or ${payoff.cover.toFixed(2)}x the gas${payoff.cover >= 1 ? ' -- the central estimate alone clears the cost' : payoff.cover >= 0.5 ? ' -- it clears the cost only if the category re-rates that far' : ' -- the board does not clear the gas, so this is a row to read, not to farm'}.`;
   return [
     {
-      text: `${p.name} records no token. It holds ${money(p.tvl_usd)} of TVL, ${grown} and ${ageText}; live tokens in its category trade at ${peerMultiple.toFixed(2)}x TVL, so the board prices this one at ${money(launchValue)}. Treat the position as a small early bet.`,
+      text: `${p.name} records no token. It holds ${money(p.tvl_usd)} of TVL, ${grown} and ${ageText}; live tokens in its category trade at ${peerMultiple.toFixed(2)}x TVL, so the board prices this one at ${money(launchValue)}. ${payout} Treat the position as a small early bet.`,
       cost: 'nothing to read the protocol page and the snapshot row',
       time: '5 minutes',
     },
@@ -90,6 +98,45 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes, never from a reply or direct message.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
     { text: `Set the exit before you enter: withdraw in one transaction after ${hold} days or on the protocol's own token announcement, and log the wallet, the dates and every transaction so the unwind repeats.`, cost: 'one withdrawal fee, usually under $5 of gas', time: '15 minutes at exit' },
   ];
+}
+
+/** What a farm position costs before it can pay: the deposit, the gas in, the weekly qualifying actions and the exit. */
+export interface FarmCost {
+  capital: number;
+  gas: number;
+  weeks: number;
+  total: number;
+}
+
+/** The break-even a reader can read at a glance: how many times the deposit has to pay back. */
+export type Verdict = 'farm' | 'thin' | 'skip';
+
+/**
+ * A farm's cost and the cover the board's own multiple gives it. Gas is the only cash that leaves:
+ * the deposit returns on exit, so the money at risk is the gas, and a row is worth farming when the
+ * implied value of the deposit, at this board's own peer multiple, covers the round trip. The cover
+ * is that ratio: below 0.5 the board's own number says the gas is the larger side of the trade,
+ * between 0.5 and 1 the position pays only if the category re-rates, and at 1 or more the board's
+ * central estimate alone clears the cost. The band says the same for the row's own low and high.
+ */
+export function farmPayoff(p: SnapshotProtocol, age: number | null, impliedValueUsd: number, lowValueUsd: number, highValueUsd: number): FarmCost & { multiple: number; share: number; claim_usd: number; cover: number; cover_low: number; cover_high: number; verdict: Verdict } {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.max(1, Math.round(hold / 30));
+  const gasIn = capital >= 250 ? 10 : 4;
+  const gasWeekly = 2 * weeks;
+  const gasOut = 5;
+  const gas = gasIn + gasWeekly + gasOut;
+  const tvl = Math.max(1, p.tvl_usd);
+  const multiple = impliedValueUsd / tvl;
+  const share = Math.min(1, capital / tvl);
+  const claim = impliedValueUsd * share;
+  const cover = claim / gas;
+  const cover_low = (lowValueUsd * share) / gas;
+  const cover_high = (highValueUsd * share) / gas;
+  const total = capital + gas;
+  const verdict: Verdict = cover >= 1 ? 'farm' : cover >= 0.5 ? 'thin' : 'skip';
+  return { capital, gas, weeks, total, multiple, share, claim_usd: claim, cover, cover_low, cover_high, verdict };
 }
 
 /** A step as one string, inside the gate's 20 to 600 characters once trimmed. */

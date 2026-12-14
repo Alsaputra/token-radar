@@ -14,7 +14,7 @@
   var I = DATA.index;
   var W = DATA.value_holdout;
   var V = DATA.value_curve;
-  var state = { q: '', category: 'all', peers: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
+  var state = { q: '', category: 'all', peers: 'all', verdict: 'all', tab: 'board', sort: 'implied', dir: -1, selected: null };
 
   // ---------- formatting ---------------------------------------------------
   var whole = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -94,6 +94,7 @@
     if (params.get('p')) state.selected = params.get('p');
     if (params.get('category')) state.category = params.get('category');
     if (params.get('peers')) state.peers = params.get('peers');
+    if (params.get('verdict')) state.verdict = params.get('verdict');
     if (params.get('tab')) state.tab = params.get('tab');
     if (params.get('sort')) state.sort = params.get('sort');
     if (params.get('dir')) state.dir = params.get('dir') === '1' ? 1 : -1;
@@ -103,6 +104,7 @@
     if (state.q) params.set('q', state.q);
     if (state.category !== 'all') params.set('category', state.category);
     if (state.peers !== 'all') params.set('peers', state.peers);
+    if (state.verdict !== 'all') params.set('verdict', state.verdict);
     if (state.tab !== 'board') params.set('tab', state.tab);
     if (state.sort !== 'implied') params.set('sort', state.sort);
     if (state.dir !== -1) params.set('dir', '1');
@@ -119,6 +121,7 @@
       if (state.category !== 'all' && (r.category || 'Unnamed') !== state.category) return false;
       if (state.peers === 'peers' && r.peer_source !== 'peers') return false;
       if (state.peers === 'index' && r.peer_source !== 'index') return false;
+      if (state.verdict !== 'all' && r.verdict !== state.verdict) return false;
       if (!q) return true;
       return (r.name + ' ' + r.slug + ' ' + (r.category || '') + ' ' + (r.chains || []).join(' ')).toLowerCase().indexOf(q) >= 0;
     });
@@ -134,6 +137,8 @@
       else if (key === 'age') { av = a.age_days === null ? 1e9 : a.age_days; bv = b.age_days === null ? 1e9 : b.age_days; }
       else if (key === 'multiple') { av = a.peer_multiple; bv = b.peer_multiple; }
       else if (key === 'odds') { av = a.launch_odds; bv = b.launch_odds; }
+      else if (key === 'cover') { av = a.cover; bv = b.cover; }
+      else if (key === 'claim') { av = a.claim_usd; bv = b.claim_usd; }
       else if (key === 'range') { av = a.high_value_usd / Math.max(1, a.low_value_usd); bv = b.high_value_usd / Math.max(1, b.low_value_usd); }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -dir;
@@ -173,19 +178,84 @@
         el('div', null,
           el('p', { class: 'kicker', text: 'Pre-token protocols, priced against the tokens their category already has' }),
           el('h1', null, 'What a token would be worth, ', el('em', { text: 'measured against live peers' }), ' and scored on rows the model never saw.'),
-          el('p', { class: 'deck' }, 'Every row is priced from the snapshot\u2019s own live-token rows. A size curve fitted on log(market cap / TVL) says what a dollar of TVL has been paid at this size, each category\u2019s own peers adjust the curve, and a logistic fit decides how likely the record is to ever carry a token. Both fits are scored on rows they never trained on, and the band each row prints is that score\u2019s own spread. ' + DATA.board_size + ' pre-token protocols priced from ' + DATA.accounted + ' in the index; no name list, no hand-typed figure.')
+          el('p', { class: 'deck' }, 'Every row is priced from the snapshot\u2019s own live-token rows. A size curve fitted on log(market cap / TVL) says what a dollar of TVL has been paid at this size, each category\u2019s own peers adjust the curve, and a logistic fit decides how likely the record is to ever carry a token. Both fits are scored on rows they never trained on, and the band each row prints is that score\u2019s own spread. ' + DATA.board_size + ' pre-token protocols priced from ' + DATA.accounted + ' in the index; no name list, no hand-typed figure. Every row then carries a payoff: what one position costs in gas, what this board\u2019s own multiple makes its claim worth, and whether the first covers the second.')
         ),
         el('div', { class: 'tiles' },
-          tile('Walk-forward miss, median', mult(W.miss_median), plural(W.n, 'live row', 'live rows') + ' priced from the others; 75% under ' + mult(W.miss_p75), true),
+          tile('Walk-forward miss, median', mult(W.miss_median), W.n + ' held-out live rows; 75% under ' + mult(W.miss_p75), true),
           tile('Launch odds, held out', 'AUC ' + E.auc.toFixed(3), 'Brier ' + E.brier.toFixed(3) + ' over ' + E.n + ' rows'),
-          tile('Range coverage', share(W.range_coverage), 'at ' + W.band_z.toFixed(2) + ' sigma, held-out market caps inside the printed range'),
-          tile('Size exponent', V.exponent.toFixed(2), 'value scales as TVL^' + V.exponent.toFixed(2) + ', slope ' + V.slope.toFixed(2) + ' per decade'),
-          tile('Index multiple', mult(I.multiple), 'at the median ' + usd(I.median_tvl_usd) + ' of TVL, ' + plural(I.peers, 'live row', 'live rows')),
-          tile('Category peers', withPeers + ' / ' + DATA.categories.length, 'categories with three or more live peers'),
-          tile('Watchlist', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'covered, and the floor of the board')
+          tile('Range coverage', share(W.range_coverage), 'held-out caps inside ' + W.band_z.toFixed(2) + ' sigma'),
+          tile('Size exponent', V.exponent.toFixed(2), 'value scales as TVL^' + V.exponent.toFixed(2) + ', slope ' + V.slope.toFixed(2) + '/decade'),
+          tile('Index multiple', mult(I.multiple), 'at ' + usd(I.median_tvl_usd) + ' median TVL, ' + plural(I.peers, 'live row', 'live rows')),
+          tile('Category peers', withPeers + ' / ' + DATA.categories.length, 'categories with 3+ live peers'),
+          tile('Watchlist', DATA.watchlist_size + ' / ' + DATA.watchlist_size, 'covered, and the floor')
         )
       ),
-      accounting()
+      verdictStrip(),
+      accounting(),
+      integrity()
+    );
+  }
+
+  // The payoff strip: three counts a reader can check against the board's own filter, and the one
+  // sentence that says how the verdict is decided. The thresholds are the ones lib/farm.ts applies:
+  // claim over gas, at 1 and at 0.5.
+  function verdictStrip() {
+    var v = DATA.verdicts;
+    var total = DATA.board_size;
+    function cell(kind, name, note) {
+      return el('button', { class: 'verdict-cell', type: 'button', 'data-kind': kind, 'aria-pressed': state.verdict === kind ? 'true' : 'false', onclick: function () { state.verdict = state.verdict === kind ? 'all' : kind; state.tab = 'board'; writeHash(); render(); } },
+        el('span', { class: 'verdict-name', text: name }),
+        el('b', { class: 'verdict-num', text: String(v[kind]) }),
+        el('span', { class: 'verdict-note', text: note })
+      );
+    }
+    return el('div', { class: 'verdicts' },
+      el('div', { class: 'verdict-head' },
+        el('span', { class: 'verdict-title', text: 'Farm or read' }),
+        el('span', { class: 'sub', text: 'Each row\u2019s claim at this board\u2019s own multiple, over the gas its own plan costs' })
+      ),
+      el('div', { class: 'verdict-grid' },
+        cell('farm', 'Farm', 'claim 1x the gas or more'),
+        cell('thin', 'Thin', 'claim between 0.5x and 1x: pays only on a re-rate'),
+        cell('skip', 'Read only', 'claim under 0.5x the gas')
+      ),
+      el('p', { class: 'verdict-foot' }, 'Arithmetic, not advice: the deposit is assumed back on exit, so gas is the only cash spent, and the claim is this board\u2019s own implied value applied to the position\u2019s size. All ' + total + ' rows carry a full plan; verdicts sum to ' + total + '.')
+    );
+  }
+
+  // The self-check strip: the page proves its own invariants from the data it was handed, and shows
+  // each one as a pass or a failure. It reads nothing but window.RADAR, so a stale or edited data.js
+  // shows up here rather than passing quietly.
+  function integrity() {
+    var checks = [];
+    function check(label, ok, detail) {
+      checks.push({ label: label, ok: !!ok, detail: detail });
+    }
+    check('Accounting adds up', DATA.board_size + DATA.live_size + DATA.never_ranked === DATA.accounted,
+      DATA.board_size + ' + ' + DATA.live_size + ' + ' + DATA.never_ranked + ' = ' + DATA.accounted);
+    check('Watchlist is on the board', DATA.ranked_size === DATA.watchlist_size, DATA.ranked_size + ' of ' + DATA.watchlist_size + ' slug rows');
+    var ranksOk = DATA.rows.every(function (r, i) { return r.rank === i + 1; });
+    check('Ranks run 1 to ' + DATA.board_size, ranksOk, ranksOk ? 'no gap, no repeat' : 'a rank is missing or repeated');
+    var bracketed = DATA.rows.every(function (r) { return r.low_value_usd <= r.implied_value_usd && r.implied_value_usd <= r.high_value_usd; });
+    check('Every band brackets its point', bracketed, bracketed ? 'low \u2264 implied \u2264 high on all rows' : 'a band does not bracket');
+    var sortedOk = DATA.rows.every(function (r, i) { return i === 0 || DATA.rows[i - 1].implied_value_usd >= r.implied_value_usd; });
+    check('Board reads strongest first', sortedOk, sortedOk ? 'implied value never rises down the board' : 'row order disagrees with the values');
+    var stepsOk = DATA.rows.every(function (r) { return r.farm_steps.length >= 3 && r.farm_steps.length <= 12 && r.farm_steps.every(function (s) { return s.length >= 20 && s.length <= 600; }); });
+    check('Every plan is 3 to 12 steps, 20 to 600 chars', stepsOk, DATA.board_size + ' rows, each step inside the gate');
+    var verdictSum = DATA.verdicts.farm + DATA.verdicts.thin + DATA.verdicts.skip;
+    check('Verdicts sum to the board', verdictSum === DATA.board_size, verdictSum + ' = ' + DATA.board_size);
+    return el('div', { class: 'integrity' },
+      el('div', { class: 'integrity-head' },
+        el('span', { class: 'integrity-title', text: 'Self-check, run in this page' }),
+        el('span', { class: 'integrity-sum', 'data-pass': checks.every(function (c) { return c.ok; }) ? 'true' : 'false', text: checks.filter(function (c) { return c.ok; }).length + ' of ' + checks.length + ' pass' })
+      ),
+      el('ul', { class: 'integrity-list' }, checks.map(function (c) {
+        return el('li', { 'data-pass': c.ok ? 'true' : 'false' },
+          el('b', { text: c.ok ? 'pass' : 'fail' }),
+          el('span', { class: 'integrity-label', text: c.label }),
+          el('span', { class: 'integrity-detail', text: c.detail })
+        );
+      }))
     );
   }
 
@@ -230,6 +300,13 @@
       el('option', { value: 'index', text: 'Reads the index', selected: state.peers === 'index' ? 'selected' : null })
     );
     peers.addEventListener('change', function () { state.peers = peers.value; writeHash(); render(); });
+    var verdict = el('select', { id: 'verdict', 'aria-label': 'Filter by payoff verdict' },
+      el('option', { value: 'all', text: 'Any verdict' }),
+      el('option', { value: 'farm', text: 'Farm: claim clears the gas', selected: state.verdict === 'farm' ? 'selected' : null }),
+      el('option', { value: 'thin', text: 'Thin: clears only on a re-rate', selected: state.verdict === 'thin' ? 'selected' : null }),
+      el('option', { value: 'skip', text: 'Read only: gas not covered', selected: state.verdict === 'skip' ? 'selected' : null })
+    );
+    verdict.addEventListener('change', function () { state.verdict = verdict.value; writeHash(); render(); });
     var boardTab = el('button', { type: 'button', 'aria-pressed': state.tab === 'board' ? 'true' : 'false', text: 'Board', onclick: function () { state.tab = 'board'; state.selected = null; writeHash(); render(); } });
     var liveTab = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live tokens', onclick: function () { state.tab = 'live'; state.selected = null; writeHash(); render(); } });
     var shown = state.tab === 'board' ? visibleRows().length : DATA.live.length;
@@ -237,6 +314,7 @@
       el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
       el('div', { class: 'field' }, el('label', { for: 'peers', text: 'Evidence' }), peers),
+      el('div', { class: 'field' }, el('label', { for: 'verdict', text: 'Verdict' }), verdict),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'View' }), el('div', { class: 'tabs' }, boardTab, liveTab)),
       el('span', { class: 'count' }, el('b', { text: String(shown) }), state.tab === 'board' ? ' of ' + DATA.board_size + ' rows' : ' of ' + DATA.live_size + ' live')
     );
@@ -298,13 +376,17 @@
         el('td', null, el('div', { class: 'value' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('div', null, el('b', { text: usd(r.implied_value_usd) }), el('span', { class: 'range', text: usd(r.low_value_usd) + ' to ' + usd(r.high_value_usd) }))
+        )),
+        el('td', null, el('div', { class: 'payoff' },
+          el('span', { class: 'verdict', 'data-kind': r.verdict, text: r.verdict === 'farm' ? 'farm' : r.verdict === 'thin' ? 'thin' : 'read' }),
+          el('span', { class: 'range', text: (r.cover >= 1 ? '' : '') + r.cover.toFixed(2) + 'x gas \u00b7 ' + usd(r.claim_usd) + ' claim' })
         ))
       ));
     });
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', null, 'Pre-token protocols, strongest implied value first, each with the range its category\u2019s own quartiles give. Select a row for its derivation and its farm plan.'),
+          el('caption', null, 'Pre-token protocols, strongest implied value first, each with the range its category\u2019s own quartiles give. The payoff column is that row\u2019s claim over the gas its own plan costs. Select a row for its derivation and its farm plan.'),
           el('thead', null, el('tr', null,
             sortHeader('implied', '#'),
             sortHeader('name', 'Protocol'),
@@ -313,7 +395,8 @@
             sortHeader('age', 'Age, no token'),
             sortHeader('multiple', 'Peer multiple'),
             sortHeader('odds', 'Launch odds'),
-            sortHeader('implied', 'Implied value')
+            sortHeader('implied', 'Implied value'),
+            sortHeader('cover', 'Payoff')
           )),
           tbody
         )
@@ -467,6 +550,19 @@
       el('p', { class: 'note', text: row.due_date ? 'Its category\u2019s live peers took ' + age(row.runway_days) + ' to token, which puts this protocol\u2019s own date at ' + row.due_date + '.' : 'The index carries no listing date for this protocol, so it has no due date; the model uses ' + M.unknown_age_days + ' days instead.' })
     ));
     var steps = row.farm_steps || [];
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Payoff' }),
+      el('p', { class: 'big' }, row.cover.toFixed(2) + 'x', el('span', { class: 'range', text: 'claim over gas, band ' + row.cover_low.toFixed(2) + 'x to ' + row.cover_high.toFixed(2) + 'x' })),
+      el('div', { class: 'derive' },
+        deriveLine('Position, from the protocol\u2019s own TVL', usd(row.capital_usd)),
+        deriveLine('Round trip\u2019s gas over ' + plural(row.weeks, 'week', 'weeks'), usd(row.gas_usd)),
+        deriveLine('The deposit over TVL', (row.share * 100).toFixed(3) + '%'),
+        deriveLine('Claim on that position at ' + mult(row.peer_multiple), usd(row.claim_usd)),
+        deriveLine('Claim over gas', row.cover.toFixed(2) + 'x'),
+        deriveLine('Verdict', row.verdict === 'farm' ? 'farm: the claim clears the gas' : row.verdict === 'thin' ? 'thin: it clears only on a re-rate' : 'read only: the gas is the larger side', row.verdict === 'farm' ? 'total' : null)
+      ),
+      el('p', { class: 'note', text: 'The deposit is assumed back on exit, so gas is the only cash spent; the claim is this board\u2019s own estimate, not a token price and not a promise. A verdict of farm says the arithmetic clears, never that the protocol will launch or that the market will pay this multiple.' })
+    ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
       el('p', { class: 'sub', text: plural(steps.length, 'step', 'steps') + ', each with what it costs and how long it takes. The plan follows the protocol\u2019s category, TVL and age; it is not investment advice.' }),

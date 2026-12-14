@@ -1,6 +1,7 @@
-﻿// Screenshot the built dashboard in headless Chrome over CDP at 1440x900. Four states:
-// the board, one protocol's detail drawer, a filtered board, and the category-multiples panel.
-// Each shot must show what its name says, so the script asserts the visible state before capturing.
+﻿// Screenshot the built dashboard in headless Chrome over CDP at 1440x1100. Four states:
+// the cover and board, one protocol's payoff and farm plan, a filtered board, and the
+// category-multiples panel. Each shot must show what its name says, so the script asserts the
+// visible state before capturing.
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
 import { join, extname, normalize } from "node:path";
@@ -24,7 +25,7 @@ const profile = mkdtempSync(join(tmpdir(), "tr-chrome-"));
 const proc = spawn(chrome, [
   "--headless=new", "--remote-debugging-port=9333", "--user-data-dir=" + profile,
   "--hide-scrollbars", "--disable-gpu", "--force-device-scale-factor=1",
-  "--window-size=1440,900", "about:blank",
+  "--window-size=1440,1100", "about:blank",
 ], { stdio: "ignore" });
 
 async function waitFor(fn, ms = 20000) {
@@ -50,7 +51,7 @@ const evalJs = async (expression) => (await send("Runtime.evaluate", { expressio
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 await send("Page.enable");
-await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1100, deviceScaleFactor: 1, mobile: false });
 await send("Emulation.setScrollbarsHidden", { hidden: true });
 
 const base = "http://127.0.0.1:7311/dashboard/index.html";
@@ -58,8 +59,8 @@ const states = [
   {
     name: "1-board.png",
     hash: "",
-    ready: "document.querySelectorAll('tbody tr').length > 200 && document.querySelector('.controls') !== null",
-    expect: "cover with validation tiles, accounting strip, controls, 241-row board",
+    ready: "document.querySelectorAll('tbody tr').length > 200 && document.querySelector('.controls') !== null && document.querySelector('.integrity-sum') !== null && document.querySelector('.integrity-sum').dataset.pass === 'true' && document.querySelectorAll('.integrity-list li').length === 7",
+    expect: "cover with validation tiles, 7 self-checks all passing, accounting strip, 241-row board",
   },
   {
     name: "2-detail.png",
@@ -70,9 +71,10 @@ const states = [
   },
   {
     name: "3-filtered.png",
-    hash: "#category=Dexs&peers=peers",
-    ready: "(() => { const rows = document.querySelectorAll('tbody tr'); const cats = [...rows].every((r) => r.querySelector('.sub').textContent.startsWith('Dexs')); return rows.length > 2 && rows.length < 60 && cats && document.querySelector('dialog[open]') === null; })()",
-    expect: "filtered board: Dexs only, 3+ peers",
+    hash: "#verdict=farm",
+    ready: "(() => { const rows = [...document.querySelectorAll('tbody tr')]; const tags = rows.every((r) => (r.querySelector('.verdict') || {}).textContent === 'farm'); const on = document.querySelector('.verdict-cell[aria-pressed=\"true\"]'); return rows.length > 40 && tags && on && on.dataset.kind === 'farm' && document.querySelector('dialog[open]') === null; })()",
+    expect: "board filtered to farm verdicts by the payoff strip",
+    settle: 300,
   },
   {
     name: "4-multiples.png",

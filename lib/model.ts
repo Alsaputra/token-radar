@@ -25,7 +25,7 @@ import type { Snapshot, SnapshotProtocol } from './types.ts';
 import { ageDays, chainCounts, features, fitOdds, isPreToken, launchRates, median, oddsHoldout, oddsOf, type HoldoutScore } from './fit.ts';
 import { BAND_Z, MIN_PEERS, PEER_PRIOR, VALUE_RIDGE, curveLog, dueDate, fitValue, valueEvidence, type CategoryResidual, type ValueEvidence, type ValueFit } from './value.ts';
 import { walkForward, type WalkForward } from './holdout.ts';
-import { farmSteps, stepText, type FarmStep } from './farm.ts';
+import { farmSteps, stepText, farmPayoff, type FarmStep, type FarmCost, type Verdict } from './farm.ts';
 import { liveRows, LIVE_ROWS, type LiveRow } from './live.ts';
 
 /** The maturity band and the growth weight, stated on the page. */
@@ -91,6 +91,8 @@ export interface BoardRow {
     high_value_usd: number;
   };
   farm_steps: string[];
+  /** What the plan costs and what it has to pay back at the board's own multiple. */
+  farm: FarmCost & { multiple: number; share: number; claim_usd: number; cover: number; cover_low: number; cover_high: number; verdict: Verdict };
 }
 
 /** The dashboard's compact view of one row. */
@@ -119,6 +121,17 @@ export interface RadarRow {
   low_value_usd: number;
   high_value_usd: number;
   farm_steps: string[];
+  capital_usd: number;
+  gas_usd: number;
+  weeks: number;
+  /** The deposit as a fraction of TVL, and the board's own claim on it in dollars. */
+  share: number;
+  claim_usd: number;
+  /** The claim over the round trip's gas: at 1 or more the board clears its own farm cost. */
+  cover: number;
+  cover_low: number;
+  cover_high: number;
+  verdict: Verdict;
 }
 
 /** The index's own figures: what the size curve says at the median live row, and its spread. */
@@ -160,6 +173,8 @@ export interface RadarData {
   rows: RadarRow[];
   live: LiveRow[];
   categories: Array<Pick<CategoryResidual, 'category' | 'peers' | 'weight' | 'runway_days' | 'pre_token'> & { residual_multiple: number }>;
+  /** How many rows each farm verdict got. */
+  verdicts: { farm: number; thin: number; skip: number };
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -321,7 +336,8 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; fit: ValueF
       low_value_usd: s.lowValue,
       high_value_usd: s.highValue,
     },
-    farm_steps: farmSteps(s.p, s.age, s.growthPct, s.implied, s.multiple, s.ev.runway_days).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.growthPct, s.implied, s.lowValue, s.highValue, s.multiple, s.ev.runway_days).map(stepText),
+    farm: farmPayoff(s.p, s.age, s.implied, s.lowValue, s.highValue),
   }));
   return { board, fit, categories, index, evidence, oddsFit };
 }
@@ -388,6 +404,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     rows: board.map(radarRow),
     live,
     categories: visible,
+    verdicts: {
+      farm: board.filter((r) => r.farm.verdict === 'farm').length,
+      thin: board.filter((r) => r.farm.verdict === 'thin').length,
+      skip: board.filter((r) => r.farm.verdict === 'skip').length,
+    },
   };
   return { board, radar };
 }
@@ -419,6 +440,15 @@ export function radarRow(row: BoardRow): RadarRow {
     low_value_usd: row.model.low_value_usd,
     high_value_usd: row.model.high_value_usd,
     farm_steps: row.farm_steps,
+    capital_usd: row.farm.capital,
+    gas_usd: row.farm.gas,
+    weeks: row.farm.weeks,
+    share: Math.round(row.farm.share * 1e8) / 1e8,
+    claim_usd: Math.round(row.farm.claim_usd),
+    cover: Math.round(row.farm.cover * 100) / 100,
+    cover_low: Math.round(row.farm.cover_low * 100) / 100,
+    cover_high: Math.round(row.farm.cover_high * 100) / 100,
+    verdict: row.farm.verdict,
   };
 }
 
